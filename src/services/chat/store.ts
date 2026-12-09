@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
+import { streamLocalMessage, toLocalChatMessages } from '../api/localClient.js'
 import type { ChatModel, CreateMessageRequest } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
 import {
@@ -11,7 +12,19 @@ import {
   uploadAttachment,
   useUploads,
 } from '../attachments.js'
-import { useSettings } from '../settings.js'
+import {
+  cancelGithubPush,
+  deleteGithubSession,
+  fetchGithubSession,
+  flushGithubPushes,
+  isGithubSyncReady,
+  pullGithubSummaries,
+  pushAllSessionsToGithub,
+  resolveActiveChatDir,
+  retryGithubPushes,
+  scheduleGithubPush,
+} from '../github/sync.js'
+import { isLocalModelConfigured, useSettings } from '../settings.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
 import {
@@ -39,8 +52,10 @@ import {
   type UserMessage,
 } from './types.js'
 
-/** deepseek-flash 同时支持深度思考与图片输入 */
-const MODEL: ChatModel = 'deepseek-flash'
+/** 云端默认模型；deepseek-flash 同时支持深度思考与图片输入 */
+const DEFAULT_MODEL: ChatModel = 'deepseek-flash'
+/** 本地模型没有服务端标题生成，使用提问内容截断作为标题 */
+const LOCAL_TITLE_LENGTH = 40
 /** 所有生成请求统一携带的助手身份说明 */
 const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
@@ -119,6 +134,8 @@ const pendingFiles = new Map<string, db.StoredFile[]>()
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, () => void>()
+/** 远端更新时间较新的会话：下次打开时优先从 GitHub 拉取内容。 */
+const remoteNewerSessions = new Set<string>()
 let accessSequence = 0
 let historyEpoch = 0
 let initTask: Promise<void> | undefined
@@ -213,6 +230,11 @@ const persist = (sessionId: string) => {
           }))
           trimSessionCache()
         }
+        // 本地落盘成功后再排队同步到 GitHub，避免把流式中间状态写进仓库。
+        const latest = getSession(sessionId)
+        if (latest) {
+          scheduleGithubPush(latest)
+        }
       })
       .catch((error: unknown) => {
         db.reportStorageError('save session')(error)
@@ -231,6 +253,30 @@ export const retrySaveSessions = () => {
   }
 }
 
+/** 手动同步：把当前全部会话推送到 GitHub，并重建远端索引。 */
+export const syncGithubNow = async (): Promise<void> => {
+  if (!isGithubSyncReady()) {
+    throw new Error('GitHub sync is not configured')
+  }
+  // 先把远端独有的会话合并进列表，再推送本地会话，完成双向同步。
+  await pullRemoteSummaries()
+  const state = get()
+  const all: Session[] = []
+  for (const summary of state.sessions) {
+    // 生成中的会话由收尾后的自动推送处理，避免把中间状态写入仓库。
+    if (Object.hasOwn(state.streaming, summary.id)) {
+      continue
+    }
+    const session = Object.hasOwn(state.sessionCache, summary.id)
+      ? state.sessionCache[summary.id]
+      : await db.loadSession(summary.id)
+    if (session) {
+      all.push({ ...session, ...summary })
+    }
+  }
+  await pushAllSessionsToGithub(all)
+}
+
 /** 离开前先合并尚未绘制的增量；隐藏期间浏览器可能暂停动画帧。 */
 export const bindChatPersistence = () => {
   const save = () => {
@@ -246,30 +292,41 @@ export const bindChatPersistence = () => {
         persist(id)
       }
     }
+    flushGithubPushes()
   }
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       save()
+    } else {
+      // 回到前台后重试因切后台/断网而失败的推送。
+      retryGithubPushes()
     }
   }
+  const onOnline = () => retryGithubPushes()
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pagehide', save)
+  window.addEventListener('online', onOnline)
   return () => {
     document.removeEventListener('visibilitychange', onVisibilityChange)
     window.removeEventListener('pagehide', save)
+    window.removeEventListener('online', onOnline)
   }
 }
 
-/** 按当前开关创建回复：深度思考对应 thinking，智能搜索控制 deepseek_web_search。 */
+/**
+ * 按当前选择创建回复：深度思考开关对云端与本地模型都生效；本地模型不支持智能搜索。
+ */
 const createReply = (): AssistantMessage => {
-  const { thinking, search } = useSettings.getState()
+  const settings = useSettings.getState()
+  const local = settings.modelProvider === 'local'
   return {
     id: createId(),
     role: 'assistant',
     createdAt: Date.now(),
-    model: MODEL,
-    thinking,
-    search,
+    model: local ? settings.localLlmModel.trim() : settings.cloudModel,
+    provider: local ? 'local' : 'deepseek',
+    thinking: settings.thinking,
+    search: local ? false : settings.search,
     prefix: true,
     status: 'pending',
     blocks: [],
@@ -295,6 +352,61 @@ const settleInterrupted = (session: Session): Session => {
   }
 }
 
+/**
+ * 启动后异步拉取 GitHub 上的会话索引并合并到列表：
+ * 远端独有的会话直接出现在历史列表；远端更新时间较新的会话在打开时再拉取内容。
+ */
+const pullRemoteSummaries = async (): Promise<void> => {
+  if (!isGithubSyncReady()) {
+    return
+  }
+  let remote: SessionSummary[]
+  try {
+    remote = await pullGithubSummaries()
+  } catch {
+    // 远端不可用时继续使用本地数据，同步状态由设置页展示
+    return
+  }
+  if (remote.length > 0) {
+    set((state) => {
+      const byId = new Map(state.sessions.map((session) => [session.id, session]))
+      for (const item of remote) {
+        const local = byId.get(item.id)
+        if (!local) {
+          byId.set(item.id, item)
+        } else if (item.updatedAt > local.updatedAt) {
+          byId.set(item.id, item)
+          remoteNewerSessions.add(item.id)
+        }
+      }
+      return { sessions: sortSessions([...byId.values()]) }
+    })
+  }
+
+  // 自愈：本地有、远端缺失或本地更新的会话补推一次，
+  // 覆盖上次刷新/断网时没同步成功的会话。
+  try {
+    const remoteById = new Map(remote.map((item) => [item.id, item]))
+    for (const summary of get().sessions) {
+      const remoteItem = remoteById.get(summary.id)
+      if (remoteItem && summary.updatedAt <= remoteItem.updatedAt) {
+        continue
+      }
+      const cached = Object.hasOwn(get().sessionCache, summary.id)
+        ? get().sessionCache[summary.id]
+        : await db.loadSession(summary.id)
+      if (cached) {
+        scheduleGithubPush({
+          ...settleInterrupted(normalizeSession(cached)),
+          ...summary,
+        })
+      }
+    }
+  } catch (error) {
+    db.reportStorageError('schedule GitHub backfill')(error)
+  }
+}
+
 export const initChat = (): Promise<void> => {
   if (get().ready) {
     return Promise.resolve()
@@ -309,6 +421,7 @@ export const initChat = (): Promise<void> => {
       const summaries = await db.loadSessionSummaries()
       if (epoch === historyEpoch) {
         set({ ready: true, sessions: sortSessions(summaries) })
+        void pullRemoteSummaries()
       }
     } catch (error) {
       if (epoch === historyEpoch) {
@@ -339,7 +452,23 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
   sessionLoads.set(id, load)
   load.promise = (async () => {
     try {
-      const stored = await db.loadSession(id)
+      let stored = await db.loadSession(id)
+      // 本地没有该会话（远端独有）或远端更新时，从 GitHub 拉取并回填本地缓存。
+      if (isGithubSyncReady() && (!stored || remoteNewerSessions.has(id))) {
+        try {
+          const remote = await fetchGithubSession(
+        id,
+        get().sessions.find((session) => session.id === id)?.dir
+      )
+          if (remote) {
+            stored = remote
+            await db.saveSession(remote)
+          }
+          remoteNewerSessions.delete(id)
+        } catch {
+          // 拉取失败时继续使用本地副本
+        }
+      }
       if (epoch !== historyEpoch || sessionLoads.get(id) !== load) {
         return
       }
@@ -423,6 +552,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     sessionAccess.clear()
     unsavedSessions.clear()
     pendingFiles.clear()
+    remoteNewerSessions.clear()
     clearAllDrafts()
     set({
       ready: true,
@@ -480,7 +610,15 @@ export const renameSession = (id: string, title: string) => {
         session.id === id ? { ...session, title } : session
       ),
     }))
-    void db.renameSession(id, title).catch(db.reportStorageError('rename session'))
+    void db
+      .renameSession(id, title)
+      .then(() => db.loadSession(id))
+      .then((session) => {
+        if (session) {
+          scheduleGithubPush(session)
+        }
+      })
+      .catch(db.reportStorageError('rename session'))
   }
 }
 
@@ -499,6 +637,10 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     return false
   }
   const epoch = historyEpoch
+  const dir =
+    (getSession(id) ?? get().sessions.find((session) => session.id === id))?.dir ?? ''
+  // 立即取消待推送，避免删除过程中防抖任务把会话重新写回 GitHub。
+  cancelGithubPush(id)
   deletingSessions.add(id)
   try {
     getStreamController(id)?.abort()
@@ -529,6 +671,8 @@ const removeSessionData = async (id: string): Promise<boolean> => {
       ),
       activeId: state.activeId === id ? null : state.activeId,
     }))
+    // 本地删除成功后尽力同步删除远端，失败不影响本地结果。
+    deleteGithubSession(id, dir)
     return true
   } catch (error) {
     db.reportStorageError('delete session')(error)
@@ -577,6 +721,8 @@ export const sendMessage = (targetSessionId: string | null) => {
       updatedAt: now,
       messages: [],
       rootMessageId: null,
+      // 新会话归入当前选中的目录
+      dir: resolveActiveChatDir(),
     }
     sessionId = session.id
     touchSession(session.id)
@@ -714,13 +860,17 @@ export const continueReply = (sessionId: string, messageId: string) => {
   ) {
     return
   }
-  const { thinking, search } = useSettings.getState()
+  const settings = useSettings.getState()
+  const provider = previous.provider ?? 'deepseek'
   const reply: AssistantMessage = {
     ...previous,
-    // 未记录请求配置的回复，续写时使用默认模型和当前开关。
-    model: previous.model ?? MODEL,
-    thinking: previous.thinking ?? thinking,
-    search: previous.search ?? search,
+    provider,
+    // 未记录请求配置的回复，续写时使用默认模型和当前开关；本地模型不支持搜索。
+    model:
+      previous.model ??
+      (provider === 'local' ? settings.localLlmModel.trim() : settings.cloudModel),
+    thinking: previous.thinking ?? settings.thinking,
+    search: provider === 'local' ? false : (previous.search ?? settings.search),
     status: 'pending',
     stopReason: undefined,
     stopDetails: undefined,
@@ -985,8 +1135,11 @@ const waitForRetry = (attempt: number, signal: AbortSignal) =>
  * 服务端判定 file_id 失效时重新补传后重发，退避重试且次数有上限，超过则按原始报错收尾。
  */
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
+  const provider = initial.provider ?? 'deepseek'
+  const local = provider === 'local'
   const controller = new AbortController()
-  if (!getSession(sessionId)?.title) {
+  // 本地模型没有服务端标题生成，只有云端请求参与自动标题。
+  if (!local && !getSession(sessionId)?.title) {
     titleRequests.add(controller)
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
@@ -1000,9 +1153,81 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   streamFlushes.set(sessionId, flush)
 
   try {
-    for (let attempt = 0; ; attempt += 1) {
-      /** 附件补齐前出错属于上传失败，请求还没有发出 */
-      let preparing = true
+    if (local) {
+      const settings = useSettings.getState()
+      if (!isLocalModelConfigured(settings)) {
+        reply = settleReply(reply, 'error', Date.now(), {
+          kind: 'protocol',
+          message: '',
+          localMessage: { key: 'localModelNotConfigured' },
+        })
+      } else {
+        try {
+          const latestReminder = request.prefix
+            ? request.prefix.latestReminder
+            : createLatestReminder(settings)
+          reply = { ...reply, latestReminder }
+          updateReply(sessionId, reply)
+          persist(sessionId)
+          const thinking = initial.thinking ?? false
+          const messages = toRequestMessages(
+            request.history,
+            request.question,
+            request.prefix,
+            thinking,
+            latestReminder
+          )
+          const events = streamLocalMessage(
+            settings.localLlmBaseUrl,
+            settings.localLlmToken,
+            (initial.model ?? settings.localLlmModel).trim(),
+            SYSTEM_PROMPT,
+            toLocalChatMessages(messages),
+            thinking,
+            controller.signal
+          )
+          const blockIndexes = new Map<number, number>()
+          for await (const event of events) {
+            reply = applyEvent(reply, event, Date.now(), blockIndexes)
+            if (document.visibilityState === 'hidden') {
+              flush()
+            } else {
+              frame ||= requestAnimationFrame(flush)
+            }
+          }
+          reply = settleReply(reply, 'done', Date.now())
+          // 本地没有服务端标题生成，成功收尾后按提问内容补标题。
+          const title = request.question.content
+            .trim()
+            .replace(/\s+/g, ' ')
+            .slice(0, LOCAL_TITLE_LENGTH)
+          if (title) {
+            updateSession(sessionId, (session) =>
+              session.title ? session : { ...session, title }
+            )
+          }
+        } catch (error) {
+          if (controller.signal.aborted) {
+            reply = settleReply(reply, 'stopped', Date.now())
+          } else if (error instanceof ApiError) {
+            reply = settleReply(reply, 'error', Date.now(), {
+              kind: error.kind,
+              message: error.message,
+              status: error.status,
+              localMessage: error.localMessage,
+            })
+          } else {
+            reply = settleReply(reply, 'error', Date.now(), {
+              kind: 'protocol',
+              message: error instanceof Error ? error.message : String(error),
+            })
+          }
+        }
+      }
+    } else {
+      for (let attempt = 0; ; attempt += 1) {
+        /** 附件补齐前出错属于上传失败，请求还没有发出 */
+        let preparing = true
       let receivedContent = false
       try {
         const prepared = await prepareFiles(sessionId, request, controller.signal)
@@ -1024,7 +1249,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const events = streamMessage(
           useSettings.getState().apiKey ?? '',
           {
-            model: initial.model ?? MODEL,
+            model: (initial.model ?? DEFAULT_MODEL) as ChatModel,
             system: SYSTEM_PROMPT,
             messages,
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
@@ -1103,6 +1328,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         }
         break
       }
+    }
     }
   } finally {
     titleRequests.delete(controller)

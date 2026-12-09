@@ -26,7 +26,7 @@
   min-width: 0;
   padding-left: 4px;
   overflow: hidden;
-  font-size: 20px;
+  font-size: 18px;
   line-height: 22px;
   font-weight: 600;
   white-space: nowrap;
@@ -77,6 +77,54 @@
 .newChatIcon {
   display: flex;
   margin-right: 6px;
+}
+
+.dirTabs {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+  margin-top: 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.dirTab {
+  flex-shrink: 0;
+  max-width: 140px;
+  height: 30px;
+  padding: 0 12px;
+  overflow: hidden;
+  border: none;
+  border-radius: 15px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--ds-transition-duration) var(--ds-ease-in-out),
+    color var(--ds-transition-duration) var(--ds-ease-in-out);
+
+  &:hover {
+    background-color: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dirTabActive {
+  background-color: var(--dsw-alias-button-ghost-active-fill);
+  color: var(--dsw-alias-brand-text);
+
+  &:hover {
+    background-color: var(--dsw-alias-button-ghost-active-hover);
+  }
 }
 
 .listWrap {

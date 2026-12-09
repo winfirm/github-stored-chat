@@ -2,9 +2,10 @@ import clsx from 'clsx'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import { IconPanelLeftOutline16, IconSettingsOutline16, NewChatIcon } from '../base/icons.js'
-import { setSiderCollapsed } from '../../services/settings.js'
+import { setActiveChatDir, setSiderCollapsed, useSettings } from '../../services/settings.js'
 import { groupSessions } from '../../services/chat/sessionGroups.js'
 import { newChat, removeSession, useChatStore } from '../../services/chat/store.js'
+import { normalizeGithubDirs } from '../../services/github/sync.js'
 import type { SessionSummary } from '../../services/chat/types.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
@@ -20,8 +21,42 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const t = useTranslate()
   const sessions = useChatStore((state) => state.sessions)
   const activeId = useChatStore((state) => state.activeId)
+  const githubDirs = useSettings((state) => state.githubDirs)
+  const activeChatDir = useSettings((state) => state.activeChatDir)
+  const dirs = useMemo(() => normalizeGithubDirs(githubDirs), [githubDirs])
+  const activeDir = dirs.includes(activeChatDir) ? activeChatDir : (dirs[0] ?? '')
+  // 配置多个目录时按目录过滤列表；历史数据中未标记目录的会话归入第一个目录。
+  const visibleSessions = useMemo(() => {
+    if (dirs.length <= 1) {
+      return sessions
+    }
+    return sessions.filter((session) => {
+      const dir = session.dir ?? ''
+      return (dirs.includes(dir) ? dir : (dirs[0] ?? '')) === activeDir
+    })
+  }, [sessions, dirs, activeDir])
   const [now, setNow] = useState(Date.now)
-  const groups = useMemo(() => groupSessions(sessions, now, t), [sessions, now, t])
+  const groups = useMemo(
+    () => groupSessions(visibleSessions, now, t),
+    [visibleSessions, now, t]
+  )
+  const selectDir = (dir: string) => {
+    if (dir === activeDir) {
+      return
+    }
+    setActiveChatDir(dir)
+    // 当前打开的会话不属于新目录时回到欢迎页，避免列表与内容不一致。
+    const { activeId: currentId, sessions: allSessions } = useChatStore.getState()
+    const current = currentId ? allSessions.find((session) => session.id === currentId) : undefined
+    if (current) {
+      const currentDir = dirs.includes(current.dir ?? '')
+        ? (current.dir ?? '')
+        : (dirs[0] ?? '')
+      if (currentDir !== dir) {
+        newChat()
+      }
+    }
+  }
   const [deleting, setDeleting] = useState<SessionSummary | null>(null)
   const [deletePending, setDeletePending] = useState(false)
 
@@ -74,6 +109,22 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
         </span>
         {t('newChat')}
       </button>
+      {dirs.length > 1 ? (
+        <div className={styles.dirTabs} role="tablist" aria-label={t('sessionDirsLabel')}>
+          {dirs.map((dir) => (
+            <button
+              key={dir || '/'}
+              type="button"
+              role="tab"
+              aria-selected={dir === activeDir}
+              className={clsx(styles.dirTab, dir === activeDir && styles.dirTabActive)}
+              onClick={() => selectDir(dir)}
+            >
+              {dir || '/'}
+            </button>
+          ))}
+        </div>
+      ) : null}
       <div className={styles.listWrap}>
         <div className={styles.list}>
           {groups.map((group) => (

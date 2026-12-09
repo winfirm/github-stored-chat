@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { useTranslate } from '../i18n/index.js'
-import { useSettings } from '../services/settings.js'
+import { isLocalModelConfigured, useSettings } from '../services/settings.js'
+import { retryGithubPushes, useGithubSync } from '../services/github/sync.js'
 import { useIsMobile, useMobileViewport, usePreventPageScroll } from './viewport.js'
 import {
   bindChatPersistence,
@@ -35,6 +36,9 @@ export const App = () => {
   const ready = useChatStore((state) => state.ready)
   const initError = useChatStore((state) => state.initError)
   const saveError = useChatStore((state) => Object.values(state.sessionSaveErrors).some(Boolean))
+  const githubSyncError = useGithubSync((state) =>
+    state.status === 'error' ? state.error : null
+  )
   const importingHistory = useChatStore((state) => state.importingHistory)
   const session = useChatStore((state) =>
     state.activeId !== null && Object.hasOwn(state.sessionCache, state.activeId)
@@ -69,8 +73,11 @@ export const App = () => {
 
   useEffect(() => {
     void initChat()
-    // 首次打开先在设置里输入 API Key
-    ensureApiKey()
+    // 首次打开先在设置里输入 API Key；已配置好本地模型时不需要云端 Key
+    const settings = useSettings.getState()
+    if (settings.modelProvider !== 'local' || !isLocalModelConfigured(settings)) {
+      ensureApiKey()
+    }
   }, [])
 
   return (
@@ -87,6 +94,14 @@ export const App = () => {
                 disabled={importingHistory}
                 onClick={retrySaveSessions}
               >
+                {t('retry')}
+              </Button>
+            </div>
+          ) : null}
+          {githubSyncError ? (
+            <div className={styles.saveError} role="alert">
+              <span>{t('settingsGithubStatusError', { message: githubSyncError })}</span>
+              <Button variant="outlined" size="s" onClick={retryGithubPushes}>
                 {t('retry')}
               </Button>
             </div>

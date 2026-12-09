@@ -6,8 +6,11 @@ import {
   IconDownloadOutline16,
   IconFollowsystemOutline16,
   IconLightOutline16,
+  IconLinkOutline16,
   IconLoadingOutline16,
+  IconRefreshOutline16,
   IconSettingsOutline16,
+  IconThinkOutline16,
   IconUploadOutline14,
 } from '../base/icons.js'
 import {
@@ -17,10 +20,21 @@ import {
   importHistory,
 } from '../../services/chat/backup.js'
 import { useIsMobile } from '../../app/viewport.js'
-import { useChatStore } from '../../services/chat/store.js'
+import { syncGithubNow, useChatStore } from '../../services/chat/store.js'
+import { useGithubSync } from '../../services/github/sync.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
   isChineseBrowser,
+  isGithubConfigured,
+  setGithubBranch,
+  setGithubDirs,
+  setGithubOwner,
+  setGithubRepo,
+  setGithubSyncEnabled,
+  setGithubToken,
+  setLocalLlmBaseUrl,
+  setLocalLlmModel,
+  setLocalLlmToken,
   setLocale,
   setLocation,
   setThemePreference,
@@ -54,6 +68,16 @@ const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode
     icon: <IconSettingsOutline16 />,
   },
   { value: 'data', label: 'settingDialogAsideDataOptionLabel', icon: <IconDataOutline16 /> },
+  {
+    value: 'model',
+    label: 'settingDialogAsideModelOptionLabel',
+    icon: <IconThinkOutline16 />,
+  },
+  {
+    value: 'github',
+    label: 'settingDialogAsideGithubOptionLabel',
+    icon: <IconLinkOutline16 />,
+  },
 ]
 
 const SettingsContent = ({
@@ -107,6 +131,10 @@ const SettingsContent = ({
               <TtsVoiceSetting />
               <LocationSetting />
             </>
+          ) : section === 'model' ? (
+            <LocalModelSettings />
+          ) : section === 'github' ? (
+            <GithubSettings />
           ) : (
             <>
               <ApiKeyField editor={apiKeyEditor} />
@@ -134,6 +162,223 @@ const SettingsContent = ({
       </Modal>
       {historyImport.file ? <ImportConfirm historyImport={historyImport} /> : null}
       {historyDelete.opened ? <DeleteAllConfirm historyDelete={historyDelete} /> : null}
+    </>
+  )
+}
+
+/** 纵向排列的设置字段：标签在上，输入框与说明在下，适合宽表单。 */
+const SettingField = ({
+  label,
+  description,
+  children,
+}: {
+  label: string
+  description?: string
+  children: ReactNode
+}) => (
+  <div className={styles.cell}>
+    <div className={styles.field}>
+      <div className={styles.label}>{label}</div>
+      {children}
+      {description ? <div className={styles.description}>{description}</div> : null}
+    </div>
+  </div>
+)
+
+/** 本地模型服务：OpenAI 兼容地址与模型名。 */
+const LocalModelSettings = () => {
+  const t = useTranslate()
+  const baseUrl = useSettings((state) => state.localLlmBaseUrl)
+  const model = useSettings((state) => state.localLlmModel)
+  const token = useSettings((state) => state.localLlmToken)
+  return (
+    <>
+      <SettingField
+        label={t('settingsLocalModelBaseUrl')}
+        description={t('settingsLocalModelBaseUrlDescription')}
+      >
+        <input
+          className={styles.input}
+          type="url"
+          spellCheck={false}
+          autoComplete="off"
+          value={baseUrl}
+          placeholder="http://localhost:1234/v1"
+          onChange={(event) => setLocalLlmBaseUrl(event.target.value)}
+        />
+      </SettingField>
+      <SettingField
+        label={t('settingsLocalModelName')}
+        description={t('settingsLocalModelNameDescription')}
+      >
+        <input
+          className={styles.input}
+          spellCheck={false}
+          autoComplete="off"
+          value={model}
+          placeholder="google/gemma-4-e4b"
+          onChange={(event) => setLocalLlmModel(event.target.value)}
+        />
+      </SettingField>
+      <SettingField
+        label={t('settingsLocalModelToken')}
+        description={t('settingsLocalModelTokenDescription')}
+      >
+        <input
+          className={styles.input}
+          type="password"
+          spellCheck={false}
+          autoComplete="off"
+          value={token}
+          placeholder={t('settingsLocalModelTokenPlaceholder')}
+          onChange={(event) => setLocalLlmToken(event.target.value)}
+        />
+      </SettingField>
+      <div className={styles.cell}>
+        <div className={styles.description}>{t('settingsLocalModelHint')}</div>
+      </div>
+    </>
+  )
+}
+
+/** GitHub 同步：仓库凭据、自动同步开关与手动同步。 */
+const GithubSettings = () => {
+  const t = useTranslate()
+  const locale = useSettings((state) => state.locale)
+  const token = useSettings((state) => state.githubToken) ?? ''
+  const owner = useSettings((state) => state.githubOwner)
+  const repo = useSettings((state) => state.githubRepo)
+  const branch = useSettings((state) => state.githubBranch)
+  const dirs = useSettings((state) => state.githubDirs)
+  const enabled = useSettings((state) => state.githubSyncEnabled)
+  const configured = useSettings((state) => isGithubConfigured(state))
+  const syncing = useGithubSync((state) => state.status === 'syncing')
+  const status = useGithubSync((state) => state.status)
+  const error = useGithubSync((state) => state.error)
+  const lastSyncedAt = useGithubSync((state) => state.lastSyncedAt)
+  const [busy, setBusy] = useState(false)
+
+  const statusText = !configured
+    ? t('settingsGithubNotConfigured')
+    : status === 'syncing'
+      ? t('settingsGithubStatusSyncing')
+      : status === 'error'
+        ? t('settingsGithubStatusError', { message: error ?? '' })
+        : lastSyncedAt
+          ? t('settingsGithubStatusLast', {
+              time: new Date(lastSyncedAt).toLocaleString(locale),
+            })
+          : t('settingsGithubStatusIdle')
+
+  const onSyncNow = async () => {
+    if (busy || syncing) {
+      return
+    }
+    setBusy(true)
+    try {
+      await syncGithubNow()
+      showToast({ key: 'settingsGithubSyncDone' })
+    } catch (error: unknown) {
+      showToast({
+        key: 'settingsGithubSyncFailed',
+        params: { message: error instanceof Error ? error.message : String(error) },
+        type: 'error',
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <SettingField
+        label={t('settingsGithubToken')}
+        description={t('settingsGithubTokenDescription')}
+      >
+        <input
+          className={styles.input}
+          type="password"
+          spellCheck={false}
+          autoComplete="off"
+          value={token}
+          placeholder={t('settingsGithubTokenPlaceholder')}
+          onChange={(event) => setGithubToken(event.target.value)}
+        />
+      </SettingField>
+      <SettingField label={t('settingsGithubOwner')}>
+        <input
+          className={styles.input}
+          spellCheck={false}
+          autoComplete="off"
+          value={owner}
+          placeholder={t('settingsGithubOwnerPlaceholder')}
+          onChange={(event) => setGithubOwner(event.target.value)}
+        />
+      </SettingField>
+      <SettingField label={t('settingsGithubRepo')}>
+        <input
+          className={styles.input}
+          spellCheck={false}
+          autoComplete="off"
+          value={repo}
+          placeholder={t('settingsGithubRepoPlaceholder')}
+          onChange={(event) => setGithubRepo(event.target.value)}
+        />
+      </SettingField>
+      <SettingField label={t('settingsGithubBranch')}>
+        <input
+          className={styles.input}
+          spellCheck={false}
+          autoComplete="off"
+          value={branch}
+          placeholder={t('settingsGithubBranchPlaceholder')}
+          onChange={(event) => setGithubBranch(event.target.value)}
+        />
+      </SettingField>
+      <SettingField
+        label={t('settingsGithubDirs')}
+        description={t('settingsGithubDirsDescription')}
+      >
+        <input
+          className={styles.input}
+          spellCheck={false}
+          autoComplete="off"
+          value={dirs}
+          placeholder={t('settingsGithubDirsPlaceholder')}
+          onChange={(event) => setGithubDirs(event.target.value)}
+        />
+      </SettingField>
+      <div className={styles.cell}>
+        <label className={styles.checkRow}>
+          <input
+            className={styles.checkbox}
+            type="checkbox"
+            checked={enabled}
+            onChange={(event) => setGithubSyncEnabled(event.target.checked)}
+          />
+          <span className={styles.checkText}>
+            <span className={styles.label}>{t('settingsGithubEnable')}</span>
+            <span className={styles.description}>{t('settingsGithubEnableDescription')}</span>
+          </span>
+        </label>
+      </div>
+      <SettingCell
+        label={t('settingDialogAsideGithubOptionLabel')}
+        description={statusText}
+        status={null}
+        action={
+          <Button
+            variant="outlined"
+            size="m"
+            className={styles.cellButton}
+            disabled={!configured || busy || syncing}
+            onClick={() => void onSyncNow()}
+          >
+            {busy || syncing ? <IconLoadingOutline16 /> : <IconRefreshOutline16 />}
+            {t('settingsGithubSyncNow')}
+          </Button>
+        }
+      />
     </>
   )
 }

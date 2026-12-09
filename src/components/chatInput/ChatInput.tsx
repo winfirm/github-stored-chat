@@ -7,7 +7,14 @@ import {
   IconStopFill16,
   IconThinkOutline14,
 } from '../base/icons.js'
-import { setSearch, setThinking, useSettings } from '../../services/settings.js'
+import {
+  setCloudModel,
+  setModelProvider,
+  setSearch,
+  setThinking,
+  useSettings,
+} from '../../services/settings.js'
+import type { ChatModel } from '../../services/api/types.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { sendMessage, stopReply, useChatStore } from '../../services/chat/store.js'
 import {
@@ -22,8 +29,9 @@ import {
 } from '../../services/chat/drafts.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import { IconButton } from '../base/IconButton.js'
+import { Select } from '../base/Select.js'
 import { Tooltip } from '../base/Tooltip.js'
-import { ensureApiKey } from '../settings/settingsDialogState.js'
+import { ensureApiKey, ensureLocalModel } from '../settings/settingsDialogState.js'
 import { DragMask, useFileDrop } from './DragMask.js'
 import { showToast } from '../base/toastState.js'
 import { ACCEPT, useUploads } from '../../services/attachments.js'
@@ -53,6 +61,10 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const importingHistory = useChatStore((state) => state.importingHistory)
   const isMobile = useIsMobile()
   const search = useSettings((state) => state.search)
+  const modelProvider = useSettings((state) => state.modelProvider)
+  const cloudModel = useSettings((state) => state.cloudModel)
+  const localModelName = useSettings((state) => state.localLlmModel)
+  const local = modelProvider === 'local'
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const togglesRef = useRef<HTMLDivElement>(null)
@@ -75,6 +87,10 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   }, [t])
 
   const acceptFiles = (files: File[]) => {
+    if (local) {
+      showToast({ key: 'localModelNoAttachments' })
+      return
+    }
     if (files.length === 0 || useChatStore.getState().importingHistory || !ensureApiKey()) {
       return
     }
@@ -82,6 +98,16 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
     if (error) {
       showToast(error)
     }
+  }
+  const onModelChange = (value: string) => {
+    if (value === 'local') {
+      if (ensureLocalModel()) {
+        setModelProvider('local')
+      }
+      return
+    }
+    setModelProvider('deepseek')
+    setCloudModel(value as ChatModel)
   }
   const retryFile = useCallback(
     (id: string) => {
@@ -141,7 +167,9 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
       return
     }
     // 文本与上传完成态由提交动作读取最新快照，不使用上一次渲染的草稿。
-    if (!ensureApiKey() || !sendMessage(sessionId)) {
+    // 本地模型不需要 DeepSeek API Key。
+    const localMode = useSettings.getState().modelProvider === 'local'
+    if ((!localMode && !ensureApiKey()) || !sendMessage(sessionId)) {
       return
     }
     stopReadAloud()
@@ -202,6 +230,22 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
       <div className={styles.functionRow}>
         {/* 深度思考 / 智能搜索开关，tooltip 在按钮上方 */}
         <div ref={togglesRef} className={styles.toggles}>
+          <Select
+            className={styles.modelSelect}
+            ariaLabel={t('modelSelectorLabel')}
+            value={local ? 'local' : cloudModel}
+            options={[
+              { value: 'deepseek-flash', label: t('modelCloudFlash') },
+              { value: 'deepseek-v4-pro', label: t('modelCloudV4Pro') },
+              {
+                value: 'local',
+                label: localModelName.trim()
+                  ? `${t('modelLocalOption')} · ${localModelName.trim()}`
+                  : t('modelLocalOption'),
+              },
+            ]}
+            onChange={onModelChange}
+          />
           <Tooltip content={t('deactivatedThinkTooltip')}>
             <button
               type="button"
@@ -214,12 +258,13 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
               <span className={styles.toggleLabel}>{t('thinkingSwitch')}</span>
             </button>
           </Tooltip>
-          <Tooltip content={t('deactivatedSearchTooltip')}>
+          <Tooltip content={local ? t('localModelNoSearch') : t('deactivatedSearchTooltip')}>
             <button
               type="button"
-              className={clsx(styles.toggle, search && styles.selected)}
+              className={clsx(styles.toggle, !local && search && styles.selected)}
               aria-label={t('search')}
-              aria-pressed={search}
+              aria-pressed={!local && search}
+              disabled={local}
               onClick={() => setSearch(!search)}
             >
               <IconGlobeLanguageOutline14 />
@@ -245,8 +290,8 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
             size="m"
             tone="primary"
             icon={<IconPaperclipOutline16 />}
-            tooltip={t('uploadFile')}
-            disabled={importingHistory}
+            tooltip={local ? t('localModelNoAttachments') : t('uploadFile')}
+            disabled={importingHistory || local}
             onClick={() => ensureApiKey() && fileInputRef.current?.click()}
           />
           <input

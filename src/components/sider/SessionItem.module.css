@@ -24,7 +24,8 @@
     &:hover,
     &.active {
       .action {
-        display: flex;
+        opacity: 1;
+        pointer-events: auto;
       }
     }
   }
@@ -39,10 +40,18 @@
   line-height: 18px;
 }
 
+/*
+ * 用透明度而不是 display 隐藏：菜单是 portal 到 body 的，指针移到菜单上后
+ * 会话行不再 hover，若触发元素被 display:none 隐藏，锚点尺寸会变成 0，
+ * 浮层就会跳到视口左上角。保留布局可让锚点位置始终有效。
+ */
 .action {
-  display: none;
+  display: flex;
   flex-shrink: 0;
   margin-left: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--ds-transition-duration) var(--ds-ease-in-out);
 }
 
 .renameInput {
@@ -61,7 +70,8 @@
 
 @media (hover: none) {
   .action {
-    display: flex;
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 

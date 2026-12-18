@@ -274,6 +274,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
         </div>
         <div className={styles.right}>
           <VoiceButton
+            className={styles.voiceButton}
             status={voice.status}
             disabled={!voice.available}
             seconds={voice.seconds}
@@ -287,6 +288,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
             }}
           />
           <IconButton
+            className={styles.attachButton}
             size="m"
             tone="primary"
             icon={<IconPaperclipOutline16 />}

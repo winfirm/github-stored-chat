@@ -265,6 +265,15 @@
   display: none;
 }
 
+/* 折叠为纯图标时与语音/文件按钮对齐：34×34、去掉文字药丸的留白与描边 */
+.collapsedToggles .toggle {
+  box-sizing: border-box;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+}
+
 .toggle {
   display: inline-flex;
   flex-shrink: 0;
@@ -338,5 +347,45 @@
   &.disabled {
     opacity: 0.4;
     cursor: not-allowed;
+  }
+}
+
+/* 移动端功能行：压缩间距并允许模型选择器收缩，避免把后面的开关挤出可视区 */
+@media not all and (min-width: 768px) {
+  .functionRow {
+    gap: 4px;
+    padding: 10px 8px;
+  }
+
+  .toggles {
+    gap: 6px;
+  }
+
+  .toggles .modelSelect {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 110px;
+    /* 收窄选择器左右留白（右侧仍给下拉箭头留足空间） */
+    padding: 0 32px 0 10px;
+  }
+
+  .right {
+    gap: 2px;
+  }
+
+  .sendButton {
+    margin-left: 2px;
+  }
+
+  /* 按钮热区保持 34px，只放大字形，避免挤占空间影响搜索按钮显示 */
+  .collapsedToggles .toggle > svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .voiceButton > svg,
+  .attachButton > svg {
+    width: 18px;
+    height: 18px;
   }
 }

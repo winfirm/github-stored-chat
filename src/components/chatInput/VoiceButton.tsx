@@ -12,11 +12,13 @@ import styles from './VoiceButton.module.css'
  * 按钮左侧显示「录音中 Ns」，窄屏不展示读秒。
  */
 export const VoiceButton = ({
+  className,
   status,
   disabled = false,
   seconds,
   onClick,
 }: {
+  className?: string
   status: VoiceInputStatus
   /** 非安全上下文中按钮置灰，tooltip 提示录音需要 HTTPS */
   disabled?: boolean
@@ -43,6 +45,7 @@ export const VoiceButton = ({
           type="button"
           className={clsx(
             styles.button,
+            className,
             recording && styles.recording,
             disabled && styles.disabled
           )}
